@@ -1,0 +1,155 @@
+**Findings**
+
+- `Critical` The join strategy is unsafe and already produces a wrong merge. `app.py:18` builds a single `stats_by_key` dict keyed only by normalized player name, then joins on that key alone at `app.py:25`. That means:
+  - duplicate normalized names would silently overwrite earlier rows
+  - team conflicts are ignored
+  - a bad source row becomes a false “successful match”
+
+  This is not theoretical: `Sandeep Sharma` is `MI` in `IPL_Mini_Auction_2026.csv:49` but `RR` in `players_enriched.csv:89`, and the app merges them anyway.
+
+- `High` Most auction rows are silently dropped, so the dashboard is built on a small and biased subset. The app does `continue` on unmatched players at `app.py:26`, with no warning or audit trail. In the current data, only `20/77` auction rows match; `57/77` are discarded. This includes high-value rows like `Cameron Green` at `IPL_Mini_Auction_2026.csv:2` and multiple mid-price entries.
+
+- `High` The headline metrics are misleading because they are computed from the merged subset, not the auction file. At `app.py:101` to `app.py:103`, the app presents overall metrics as if they describe the auction, but they only cover matched rows. Current numbers:
+  - full auction average price: `2.74 Cr`
+  - matched subset average price: `4.03 Cr`
+  - full auction top price: `25.20 Cr`
+  - matched subset top price: `18.00 Cr`
+
+  The displayed metrics overstate average price and understate top price.
+
+- `High` The app claims ROI analysis that it never computes. The “Strategic Conclusion” says bidders should focus on “Impact Points per Crore” at `app.py:114`, and the FAQ says “Based on our ROI metric” at `app.py:124`. There is no ROI/value metric anywhere in the code.
+
+- `Medium` The feedback form claims persistence that does not exist. `app.py:156` says feedback “has been recorded”, but nothing is written to disk, DB, session state, or external service.
+
+- `Medium` The visualization logic uses batting strike rate as marker size for every player, including bowlers, at `app.py:62`. For bowlers this is a poor proxy for impact and distorts the chart.
+
+- `Medium` Role taxonomy is inconsistent between sources, and the app does not normalize it. Auction roles use `WK-Batter` while stats roles use `Wicketkeeper`; example: `IPL_Mini_Auction_2026.csv:37` vs `players_enriched.csv:19`. There is also a direct role mismatch for `Finn Allen`: `Batter` in `IPL_Mini_Auction_2026.csv:30` vs `Wicketkeeper` in `players_enriched.csv:46`.
+
+- `Medium` Data quality in the CSVs is insufficient for a name-only merge. There is at least one likely typo pair: `Mukul Choudhary` in `IPL_Mini_Auction_2026.csv:18` vs `Mukesh Choudhary` in `players_enriched.csv:15`. This is exactly the kind of issue a naive merge cannot tolerate.
+
+- `Low` The stats CSV contains floating-point artifacts like `92.74000000000001` at `players_enriched.csv:8`. This will leak into displays or downstream calculations if surfaced directly.
+
+- `Low` The `rating` form field is collected but never used at `app.py:147`.
+
+**Pandas Merge Review**
+
+The current `app.py` no longer imports `pandas`, but its logic is equivalent to:
+
+```python
+auction.merge(stats, on="match_key", how="inner")
+```
+
+That strategy is the wrong baseline here. Problems:
+
+- `inner` hides data loss instead of surfacing it
+- joining only on normalized name is too weak
+- no `validate='1:1'`
+- no duplicate-key detection
+- no post-merge team consistency checks
+- no unresolved-name workflow for typos/aliases
+
+A safer pandas version is:
+
+```python
+import pandas as pd
+
+ALIASES = {
+    "mukulchoudhary": "mukeshchoudhary",
+}
+
+def normalize_name(name: str) -> str:
+    key = str(name).lower().replace(".", "").replace(" ", "").strip()
+    return ALIASES.get(key, key)
+
+auction = pd.read_csv("IPL_Mini_Auction_2026.csv")
+stats = pd.read_csv("players_enriched.csv")
+
+auction["match_key"] = auction["Player"].map(normalize_name)
+stats["match_key"] = stats["Player_Name"].map(normalize_name)
+
+dupe_stats = stats[stats.duplicated("match_key", keep=False)]
+if not dupe_stats.empty:
+    raise ValueError(f"Duplicate stats keys:\n{dupe_stats[['Player_Name', 'Team', 'match_key']]}")
+
+merged = auction.merge(
+    stats,
+    on="match_key",
+    how="left",
+    suffixes=("_auction", "_stats"),
+    indicator=True,
+    validate="1:1",
+)
+
+team_conflicts = merged[
+    (merged["_merge"] == "both") &
+    (merged["Team_auction"] != merged["Team_stats"])
+]
+
+unmatched = merged[merged["_merge"] == "left_only"]
+
+if not team_conflicts.empty:
+    st.error(f"Team conflicts found: {len(team_conflicts)}")
+if not unmatched.empty:
+    st.warning(f"Unmatched auction players: {len(unmatched)}")
+```
+
+**Missing Features Claimed But Not Implemented**
+
+- ROI / value-for-money metric is claimed but absent.
+- “Smartest buy” is claimed but not ranked.
+- “Feedback recorded” is claimed but not persisted.
+- “Data discovery” conclusions are hardcoded, not computed from the data.
+- No merge-quality diagnostics are shown even though merge quality is the main risk in the app.
+
+**Suggested Fixes**
+
+Use separate metrics for auction coverage and matched analysis:
+
+```python
+total_auction = len(auction)
+matched_count = (merged["_merge"] == "both").sum()
+match_rate = matched_count / total_auction if total_auction else 0
+
+st.metric("Auction Entries", total_auction)
+st.metric("Matched Profiles", matched_count)
+st.metric("Match Rate", f"{match_rate:.0%}")
+```
+
+Implement an actual ROI metric:
+
+```python
+analysis = merged[merged["_merge"] == "both"].copy()
+analysis["roi_score"] = analysis["Overall_Score"] / analysis["Price_Cr"].replace(0, pd.NA)
+
+best_value = analysis.sort_values("roi_score", ascending=False)
+st.dataframe(best_value[["Player", "Team_auction", "Price_Cr", "Overall_Score", "roi_score"]].head(10))
+```
+
+Persist feedback instead of only showing success:
+
+```python
+import csv
+from datetime import datetime
+
+if submit_button and name and comments:
+    with open("feedback.csv", "a", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow([datetime.utcnow().isoformat(), name, rating, comments])
+    st.success(f"Thank you, {name}! Your feedback has been recorded.")
+```
+
+Use a role-aware marker size instead of raw strike rate for everyone:
+
+```python
+analysis["marker_size"] = analysis.apply(
+    lambda row: row["Wickets"] * 2 if row["Role_auction"] == "Bowler"
+    else max(row["Strike_Rate"] / 8, 10),
+    axis=1,
+)
+```
+
+**Data Quality Summary**
+
+`IPL_Mini_Auction_2026.csv` is parseable and numerically clean, but it does not align well with `players_enriched.csv`. `players_enriched.csv` is also parseable, but it contains team conflicts, role taxonomy drift, likely name typos, and precision artifacts. The major operational problem is not malformed CSV syntax; it is semantic inconsistency across the two sources.
+
+Residual risk: I did not validate whether the cricket stats themselves are real-world accurate, only whether the two files are internally consistent enough for this app to rely on them.
